@@ -3,6 +3,7 @@ use anyhow::{Context, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use dropbox_sdk::default_client::UserAuthDefaultClient;
 use dropbox_sdk::files::{self, DownloadArg};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -14,16 +15,14 @@ pub struct Downloader {
 }
 
 pub struct DownloadRequest {
-    pub path: String,
+    pub paths_mtimes: Vec<(String, i64)>,
     pub rev: String,
     pub size: u64,
-    pub mtime: i64,
     pub content_hash: String,
 }
 
 pub struct DownloadResult {
-    pub path: String,
-    pub mtime: i64,
+    pub paths_mtimes: Vec<(String, i64)>,
     pub content_hash: String,
     pub result: anyhow::Result<()>,
 }
@@ -44,20 +43,18 @@ impl Downloader {
             threads.push(thread::spawn(move || {
                 while let Ok(job) = jobs_rx.recv() {
                     let mut result = DownloadResult {
-                        path: job.path.clone(),
-                        mtime: job.mtime,
+                        paths_mtimes: job.paths_mtimes.clone(),
                         content_hash: job.content_hash.clone(),
                         result: Ok(()),
                     };
 
                     if let Err(e) = download(
-                        job.path.clone(),
+                        job.paths_mtimes.clone(),
                         job.rev.clone(),
-                        job.mtime,
                         job.size,
                         client.as_ref(),
                     ) {
-                        result.result = Err(e).context(format!("failed to download {}", job.path));
+                        result.result = Err(e).context(format!("failed to download {}", job.paths_mtimes[0].0));
                     }
 
                     results_tx.send(result).unwrap();
@@ -70,20 +67,20 @@ impl Downloader {
 }
 
 fn download(
-    path: String,
+    paths_mtimes: Vec<(String, i64)>,
     rev: String,
-    mtime: i64,
     size: u64,
     client: &UserAuthDefaultClient,
 ) -> anyhow::Result<()> {
-    OUT.get().unwrap().download_progress(&path, 0, size);
+    let first_path = paths_mtimes[0].0.clone();
+    OUT.get().unwrap().download_progress(&first_path, 0, size);
 
     let result = files::download(client, &DownloadArg::new(format!("rev:{rev}")), None, None)?;
 
     let mut src = result
         .body
         .ok_or_else(|| anyhow!("missing body in API download result"))?;
-    let mut dest = crate::create_file(&path)?;
+    let mut dest = crate::create_file(&first_path)?;
 
     // copy in chunks so we can update progress
     let mut written = 0u64;
@@ -95,15 +92,27 @@ fn download(
         }
         dest.write_all(&buf[0..r]).context("failed to write")?;
         written += r as u64;
-        OUT.get().unwrap().download_progress(&path, written, size);
+        OUT.get().unwrap().download_progress(&first_path, written, size);
     }
 
     if written != size {
         bail!("written size ({written}) doesn't match expected size ({size})");
     }
 
-    dest.set_modified(SystemTime::UNIX_EPOCH + Duration::seconds(mtime))
-        .context("failed to set mtime")?;
+    for (i, (path, mtime)) in paths_mtimes.into_iter().enumerate() {
+        if i == 0 {
+            dest.flush()?;
+        } else {
+            let local_path = crate::new_local_file_path(&path)?;
+            debug!("copying {first_path:?} to {local_path:?}");
+            dest = fs::copy(&first_path, &local_path)
+                .and_then(|_size| File::open(&local_path))
+                .with_context(|| format!("failed to copy {first_path:?} to {local_path:?}"))?;
+        };
+
+        dest.set_modified(SystemTime::UNIX_EPOCH + Duration::seconds(mtime))
+            .with_context(|| format!("failed to set mtime on {path:?}"))?;
+    }
 
     Ok(())
 }

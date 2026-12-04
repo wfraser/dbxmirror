@@ -243,13 +243,15 @@ fn complete_downloads(
                 result = Err(e);
             }
 
-            OUT.get().unwrap().abandon_bar(&rx.path);
+            OUT.get().unwrap().abandon_bar(&rx.paths_mtimes[0].0);
 
             // Complete any other pending finished downloads.
             continue;
         }
 
-        db.set_file(&rx.path, rx.mtime, &rx.content_hash)?;
+        for (path, mtime) in rx.paths_mtimes {
+            db.set_file(&path, mtime, &rx.content_hash)?;
+        }
     }
     result
 }
